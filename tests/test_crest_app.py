@@ -610,6 +610,7 @@ class _FakeCiaSite:
             )
             return html(
                 "<html><head><title>Advanced Search</title></head><body>"
+                "<div>Search found 1,354 items</div>"
                 f'<table class="views-table"><tbody>{row}</tbody></table></body></html>'
             )
         if url.endswith(".pdf"):
@@ -633,7 +634,9 @@ def test_cia_connector_activates_only_when_search_and_document_acquisition_work(
     assert probe.connector.state == "available"
     assert probe.search_http_status == 200
     assert probe.document_http_status == 200
-    summary = connector.search("domestic collection", limit=5).results[0]
+    response = connector.search("domestic collection", limit=5)
+    assert response.total_matches == 1354
+    summary = response.results[0]
     assert summary.title == "Test memorandum"
     assert summary.publication_date == "April 15, 1976"
     assert any("%22domestic+collection%22" in url for url in site.requested)

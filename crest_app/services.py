@@ -103,8 +103,9 @@ class CiaReadingRoomConnector:
     The site redirects plain HTTP clients to its landing page, so search results
     and PDFs are fetched by ``BrowserFetcher``. Search reads the advanced-search
     table (20 rows per page); a document is its PDF, extracted with the same
-    text-or-OCR path as uploads. The site stops paging at 1,000 results, so
-    ``total_matches`` never exceeds 1000.
+    text-or-OCR path as uploads. ``total_matches`` is the count the site prints
+    ("Search found N items"); its pager only links to page 49, but later pages
+    still return rows.
     """
 
     search_endpoint = "https://www.cia.gov/readingroom/advanced-search-view"
@@ -140,7 +141,9 @@ class CiaReadingRoomConnector:
                 self._fetcher.reset()  # a stale session answers with blank pages
         raise ConnectorUnavailable("CIA site returned a blank page after a session reset.")
 
-    def _results_page(self, query: str, page_number: int) -> list[DocumentSummary]:
+    def _results_page(
+        self, query: str, page_number: int
+    ) -> tuple[list[DocumentSummary], int | None]:
         parameters = urllib.parse.urlencode(
             {"keyword": f'"{query}"' if " " in query else query, "page": page_number}
         )
@@ -169,33 +172,19 @@ class CiaReadingRoomConnector:
                     score=0.0,
                 )
             )
-        return results
-
-    def _last_page_index(self, query: str) -> int:
-        parameters = urllib.parse.urlencode(
-            {"keyword": f'"{query}"' if " " in query else query}
-        )
-        _, soup = self._get_html(f"{self.search_endpoint}?{parameters}")
-        last = soup.find("a", string=re.compile(r"last", re.I), href=re.compile(r"page=\d+"))
-        if last is None:
-            return 0
-        return int(re.search(r"page=(\d+)", last["href"]).group(1))  # type: ignore[union-attr]
+        found = re.search(r"Search found ([\d,]+) items?", soup.get_text(" "))
+        return results, int(found.group(1).replace(",", "")) if found else None
 
     def search(self, query: str, *, limit: int) -> SearchResponse:
         pages_needed = -(-limit // self.page_size)
         results: list[DocumentSummary] = []
+        reported_total: int | None = None
         for page_number in range(pages_needed):
-            rows = self._results_page(query, page_number)
+            rows, found = self._results_page(query, page_number)
+            reported_total = found if found is not None else reported_total
             results.extend(rows)
             if len(rows) < self.page_size:
                 break
-        total = len(results)
-        if len(results) >= self.page_size:
-            last_index = self._last_page_index(query)
-            if last_index:
-                total = last_index * self.page_size + len(
-                    self._results_page(query, last_index)
-                )
         results = results[:limit]
         for rank, item in enumerate(results):
             results[rank] = item.model_copy(update={"score": float(len(results) - rank)})
@@ -208,7 +197,7 @@ class CiaReadingRoomConnector:
         return SearchResponse(
             query=query,
             connector_id="cia-reading-room-live",
-            total_matches=max(total, len(results)),
+            total_matches=max(reported_total or 0, len(results)),
             results=results,
         )
 
