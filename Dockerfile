@@ -31,6 +31,15 @@ RUN apt-get update \
     && python -m pip install --no-cache-dir -r requirements.txt /wheels/*.whl \
     && rm -rf /wheels
 
+# The live CIA connector drives headless Chromium: the site redirects plain HTTP
+# clients and the HeadlessChrome user agent to its landing page. Browsers go in
+# a shared path so the unprivileged runtime user can launch them.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN apt-get update \
+    && python -m playwright install --with-deps chromium \
+    && chmod -R a+rX /opt/ms-playwright \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY crest_app /app/crest_app
 
 COPY crest_pipeline.py /app/crest_pipeline.py

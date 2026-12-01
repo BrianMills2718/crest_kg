@@ -42,11 +42,13 @@ extracted assertion's exact source evidence.
   original bytes and validated extracted text share one content-addressed ID.
   Batch ingestion applies the byte/page/pixel/text ceilings independently and
   reports every success and failure without rolling back valid siblings.
-- `cia-reading-room-live`: implemented against the official current
-  `/search/results` response and Reading Room HTML contract, but visibly
-  unavailable unless both search and document acquisition succeed. As of
-  2026-08-20, official search returns HTTP 403 from the workstation and Mac
-  mini, and direct document routes redirect to the landing page.
+- `cia-reading-room-live`: reads the Reading Room through headless Chromium
+  (Playwright). Search parses the site's advanced-search table (20 rows per
+  page; the site stops at 1,000 results) and a document is its PDF, extracted
+  with the same text-or-OCR path as uploads. The site redirects plain HTTP
+  clients and the `HeadlessChrome` user agent to its landing page, which is why
+  the earlier `/search/results` client returned 403 on 2026-08-20. It remains
+  visibly unavailable unless both search and document acquisition succeed.
 
 Additional corpora and a repaired live connector should implement the same
 `SourceConnector` search/document/probe boundary rather than introduce another

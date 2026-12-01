@@ -580,43 +580,73 @@ def test_graphs_from_private_sources_are_operator_only(
     )
 
 
-def test_cia_connector_activates_only_when_search_and_document_acquisition_work(
-    monkeypatch,
-) -> None:
-    connector = CiaReadingRoomConnector()
+class _FakeCiaSite:
+    """Serves canned Reading Room pages through the connector's Fetcher seam."""
+
+    def __init__(self) -> None:
+        import fitz
+
+        pdf = fitz.open()
+        pdf.new_page().insert_text((72, 72), "Rowan reported from Vienna about domestic collection.")
+        self.pdf_bytes = pdf.tobytes()
+        self.requested: list[str] = []
+        self.blank_first_search = False
+
+    def fetch(self, url: str):
+        from crest_app.browser_fetch import Fetched
+
+        self.requested.append(url)
+
+        def html(body: str) -> Fetched:
+            return Fetched(200, body.encode(), url, "text/html")
+
+        if "advanced-search-view" in url:
+            if self.blank_first_search:
+                self.blank_first_search = False
+                return html("<html><head><title>&nbsp;</title></head></html>")
+            row = (
+                '<tr><td><a href="/readingroom/document/cia-test-1">Test memorandum</a></td>'
+                "<td>April 15, 1976</td></tr>"
+            )
+            return html(
+                "<html><head><title>Advanced Search</title></head><body>"
+                f'<table class="views-table"><tbody>{row}</tbody></table></body></html>'
+            )
+        if url.endswith(".pdf"):
+            return Fetched(200, self.pdf_bytes, url, "application/pdf")
+        return html(
+            "<html><head><title>Test memorandum | CIA FOIA</title></head><body>"
+            '<div class="field-label-inline"><div class="field-label">Collection:</div>'
+            '<div class="field-item">CREST</div></div>'
+            '<a href="/readingroom/docs/CIA-TEST-1.pdf">PDF</a></body></html>'
+        )
+
+    def reset(self) -> None:
+        self.requested.append("reset")
+
+
+def test_cia_connector_activates_only_when_search_and_document_acquisition_work() -> None:
+    site = _FakeCiaSite()
+    connector = CiaReadingRoomConnector(fetcher=site)
     assert isinstance(connector, SourceConnector)
-    result_url = "https://www.cia.gov/readingroom/document/cia-test-1"
-    search_payload = {
-        "web": {
-            "total": 1,
-            "results": [
-                {
-                    "url": result_url,
-                    "title": "<b>Test memorandum</b>",
-                    "snippet": "A <em>grounded</em> source result.",
-                }
-            ],
-        }
-    }
-    document_html = b"""
-        <h1 class="documentFirstHeading">Test memorandum</h1>
-        <div class="field-label-inline"><div class="field-label">Collection:</div><div class="field-item">CREST</div></div>
-        <div class="field-name-body"><div class="field-item">Rowan reported from Vienna.</div></div>
-    """
-
-    def fake_get(url: str):
-        if url.startswith(connector.search_endpoint):
-            import json
-
-            return 200, json.dumps(search_payload).encode(), url
-        return 200, document_html, result_url
-
-    monkeypatch.setattr(connector, "_get", fake_get)
     probe = connector.probe()
     assert probe.connector.state == "available"
     assert probe.search_http_status == 200
     assert probe.document_http_status == 200
+    summary = connector.search("domestic collection", limit=5).results[0]
+    assert summary.title == "Test memorandum"
+    assert summary.publication_date == "April 15, 1976"
+    assert any("%22domestic+collection%22" in url for url in site.requested)
     detail = connector.detail("cia-test-1")
     assert detail.connector_id == "cia-reading-room-live"
     assert detail.metadata["Collection"] == "CREST"
+    assert detail.metadata["Extraction"] == "pdf-text"
     assert "Rowan reported" in detail.body_preview
+
+
+def test_cia_connector_resets_a_stale_browser_session_once() -> None:
+    site = _FakeCiaSite()
+    site.blank_first_search = True
+    connector = CiaReadingRoomConnector(fetcher=site)
+    assert connector.search("disinformation", limit=1).results
+    assert "reset" in site.requested
