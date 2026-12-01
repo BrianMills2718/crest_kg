@@ -44,7 +44,7 @@ extracted assertion's exact source evidence.
   reports every success and failure without rolling back valid siblings.
 - `cia-reading-room-live`: reads the Reading Room through headless Chromium
   (Playwright). Search parses the site's advanced-search table (20 rows per
-  page; the site stops at 1,000 results) and a document is its PDF, extracted
+  page; the total is the site's own "Search found N items" count) and a document is its PDF, extracted
   with the same text-or-OCR path as uploads. The site redirects plain HTTP
   clients and the `HeadlessChrome` user agent to its landing page, which is why
   the earlier `/search/results` client returned 403 on 2026-08-20. It remains
