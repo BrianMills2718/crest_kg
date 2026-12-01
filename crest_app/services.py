@@ -9,9 +9,7 @@ import re
 import secrets
 import tempfile
 import threading
-import urllib.error
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +24,8 @@ from crest_pipeline import (
     run_extraction,
 )
 
-from .acquisition import ExtractedUpload
+from .acquisition import AcquisitionError, ExtractedUpload, extract_upload
+from .browser_fetch import BrowserFetcher, BrowserUnavailable, Fetcher
 from .briefing import generate_evidence_brief
 from .connectors import SourceConnector
 from .models import (
@@ -99,103 +98,117 @@ class ConnectorUnavailable(RuntimeError):
 
 
 class CiaReadingRoomConnector:
-    """Best-effort adapter for the CIA's current official search surface."""
+    """Live CIA Reading Room adapter that reads the site through a headless browser.
 
-    search_endpoint = "https://www.cia.gov/search/results"
+    The site redirects plain HTTP clients to its landing page, so search results
+    and PDFs are fetched by ``BrowserFetcher``. Search reads the advanced-search
+    table (20 rows per page); a document is its PDF, extracted with the same
+    text-or-OCR path as uploads. The site stops paging at 1,000 results, so
+    ``total_matches`` never exceeds 1000.
+    """
 
-    def __init__(self, *, timeout_seconds: float = 8.0) -> None:
-        self.timeout_seconds = timeout_seconds
+    search_endpoint = "https://www.cia.gov/readingroom/advanced-search-view"
+    page_size = 20
+
+    def __init__(self, *, fetcher: Fetcher | None = None) -> None:
+        self._fetcher: Fetcher = fetcher or BrowserFetcher()
         self._result_urls: dict[str, str] = {}
         self._documents: dict[str, RawDocument] = {}
         self.last_status = ConnectorStatus(
             id="cia-reading-room-live",
             label="CIA Reading Room live",
             state="unavailable",
-            detail=(
-                "Official search currently returns access denied and direct Reading Room "
-                "document routes redirect to the landing page."
-            ),
+            detail="Not checked yet; run the connector probe.",
         )
 
-    @staticmethod
-    def _plain_html(value: str) -> str:
-        from html import unescape
-
-        return " ".join(unescape(re.sub(r"<[^>]+>", " ", value)).split())
-
-    def _get(self, url: str) -> tuple[int, bytes, str]:
-        request = urllib.request.Request(
-            url,
-            headers={
-                "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
-                "Referer": "https://www.cia.gov/search/",
-                "User-Agent": (
-                    "CREST-Research-Workbench/0.2 "
-                    "(+https://github.com/BrianMills2718/crest_kg)"
-                ),
-            },
-        )
+    def _get_html(self, url: str) -> tuple[int, Any]:
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                return response.status, response.read(), response.geturl()
-        except urllib.error.HTTPError as exc:
-            raise ConnectorUnavailable(
-                f"CIA official endpoint returned HTTP {exc.code}."
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise ConnectorUnavailable(f"CIA official endpoint failed: {exc.reason}") from exc
+            from bs4 import BeautifulSoup
+        except ImportError as exc:  # pragma: no cover - packaging guard
+            raise ConnectorUnavailable("The CIA HTML parser is unavailable.") from exc
+        for attempt in (1, 2):
+            try:
+                page = self._fetcher.fetch(url)
+            except BrowserUnavailable as exc:
+                raise ConnectorUnavailable(str(exc)) from exc
+            if page.status != 200:
+                raise ConnectorUnavailable(f"CIA site returned HTTP {page.status}.")
+            soup = BeautifulSoup(page.body, "html.parser")
+            if soup.title and soup.title.get_text(strip=True):
+                return page.status, soup
+            if attempt == 1 and hasattr(self._fetcher, "reset"):
+                self._fetcher.reset()  # a stale session answers with blank pages
+        raise ConnectorUnavailable("CIA site returned a blank page after a session reset.")
 
-    def search(self, query: str, *, limit: int) -> SearchResponse:
+    def _results_page(self, query: str, page_number: int) -> list[DocumentSummary]:
         parameters = urllib.parse.urlencode(
-            {
-                "query": query,
-                "sitelimit": "www.cia.gov/readingroom",
-                "limit": min(limit, 50),
-            }
+            {"keyword": f'"{query}"' if " " in query else query, "page": page_number}
         )
-        status, body, _ = self._get(f"{self.search_endpoint}?{parameters}")
-        try:
-            payload = json.loads(body)
-            web = payload["web"]
-            raw_results = web["results"]
-        except (json.JSONDecodeError, KeyError, TypeError) as exc:
-            raise ConnectorUnavailable(
-                "CIA official search returned an unsupported response."
-            ) from exc
-
+        _, soup = self._get_html(f"{self.search_endpoint}?{parameters}")
         results: list[DocumentSummary] = []
-        for rank, item in enumerate(raw_results[:limit]):
-            url = str(item.get("url") or "").strip()
-            if "/readingroom/document/" not in url:
+        for row in soup.select("table.views-table tbody tr"):
+            link = row.find("a", href=True)
+            if link is None or "/readingroom/document/" not in link["href"]:
                 continue
+            url = urllib.parse.urljoin("https://www.cia.gov", link["href"])
             document_id = url.rstrip("/").rsplit("/", 1)[-1]
-            title = self._plain_html(str(item.get("title") or document_id))
-            snippet = self._plain_html(str(item.get("snippet") or ""))
+            cells = [cell.get_text(" ", strip=True) for cell in row.find_all("td")]
+            date = next((c for c in cells[1:] if re.search(r"\d{4}", c)), None)
             self._result_urls[document_id] = url
             results.append(
                 DocumentSummary(
                     document_id=document_id,
                     connector_id="cia-reading-room-live",
-                    title=title,
+                    title=link.get_text(" ", strip=True) or document_id,
                     source_url=url,
                     document_type="CIA Reading Room",
                     collection=None,
-                    publication_date=None,
+                    publication_date=date,
                     page_count=None,
-                    snippet=snippet,
-                    score=float(limit - rank),
+                    snippet="",
+                    score=0.0,
                 )
             )
+        return results
+
+    def _last_page_index(self, query: str) -> int:
+        parameters = urllib.parse.urlencode(
+            {"keyword": f'"{query}"' if " " in query else query}
+        )
+        _, soup = self._get_html(f"{self.search_endpoint}?{parameters}")
+        last = soup.find("a", string=re.compile(r"last", re.I), href=re.compile(r"page=\d+"))
+        if last is None:
+            return 0
+        return int(re.search(r"page=(\d+)", last["href"]).group(1))  # type: ignore[union-attr]
+
+    def search(self, query: str, *, limit: int) -> SearchResponse:
+        pages_needed = -(-limit // self.page_size)
+        results: list[DocumentSummary] = []
+        for page_number in range(pages_needed):
+            rows = self._results_page(query, page_number)
+            results.extend(rows)
+            if len(rows) < self.page_size:
+                break
+        total = len(results)
+        if len(results) >= self.page_size:
+            last_index = self._last_page_index(query)
+            if last_index:
+                total = last_index * self.page_size + len(
+                    self._results_page(query, last_index)
+                )
+        results = results[:limit]
+        for rank, item in enumerate(results):
+            results[rank] = item.model_copy(update={"score": float(len(results) - rank)})
         self.last_status = ConnectorStatus(
             id="cia-reading-room-live",
             label="CIA Reading Room live",
             state="available",
-            detail="Official CIA search and document acquisition are responding.",
+            detail="Browser search and document acquisition are responding.",
         )
         return SearchResponse(
             query=query,
             connector_id="cia-reading-room-live",
-            total_matches=int(web.get("total") or len(results)),
+            total_matches=max(total, len(results)),
             results=results,
         )
 
@@ -205,26 +218,40 @@ class CiaReadingRoomConnector:
         url = self._result_urls.get(document_id)
         if not url:
             raise KeyError(document_id)
-        _, body, final_url = self._get(url)
-        if final_url.rstrip("/") == "https://www.cia.gov/readingroom":
-            raise ConnectorUnavailable(
-                "CIA document acquisition redirected to the Reading Room landing page."
-            )
+        _, soup = self._get_html(url)
+        pdf_link = soup.find("a", href=re.compile(r"/readingroom/docs/.*\.pdf", re.I))
+        if pdf_link is None:
+            raise ConnectorUnavailable("CIA document page exposes no PDF link.")
+        pdf_url = urllib.parse.urljoin(url, pdf_link["href"])
         try:
-            from bs4 import BeautifulSoup
-        except ImportError as exc:  # pragma: no cover - packaging guard
-            raise ConnectorUnavailable("The CIA HTML parser is unavailable.") from exc
-        soup = BeautifulSoup(body, "html.parser")
+            pdf = self._fetcher.fetch(pdf_url)
+        except BrowserUnavailable as exc:
+            raise ConnectorUnavailable(str(exc)) from exc
+        if pdf.status != 200 or not pdf.body.startswith(b"%PDF"):
+            raise ConnectorUnavailable(f"CIA PDF download failed (HTTP {pdf.status}).")
         heading = soup.select_one("h1.documentFirstHeading") or soup.find("h1")
-        body_node = soup.select_one(".field-name-body .field-item")
-        text = body_node.get_text("\n", strip=True) if body_node else ""
-        if not text.strip():
-            raise ConnectorUnavailable(
-                "CIA document page did not expose readable source text."
+        title = (
+            heading.get_text(" ", strip=True)
+            if heading
+            else (soup.title.get_text(strip=True) if soup.title else document_id)
+        )
+        try:
+            extracted = extract_upload(
+                pdf.body,
+                filename=f"{document_id}.pdf",
+                supplied_title=title,
+                max_pages=int(os.getenv("CREST_MAX_UPLOAD_PAGES", "50")),
+                max_extracted_chars=int(os.getenv("CREST_MAX_EXTRACTED_CHARS", "1000000")),
+                max_image_pixels=int(os.getenv("CREST_MAX_IMAGE_PIXELS", "40000000")),
             )
+        except AcquisitionError as exc:
+            raise ConnectorUnavailable(f"CIA PDF text extraction failed: {exc}") from exc
         metadata: dict[str, str] = {
             "Document Number": document_id,
             "Connector": "cia-reading-room-live",
+            "Extraction": extracted.extraction_method,
+            "Pages": str(extracted.page_count),
+            "PDF": pdf_url,
         }
         for field in soup.select(".field-label-inline"):
             label = field.select_one(".field-label")
@@ -234,10 +261,7 @@ class CiaReadingRoomConnector:
                     " ", strip=True
                 )
         document = RawDocument(
-            url=url,
-            title=heading.get_text(" ", strip=True) if heading else document_id,
-            metadata=metadata,
-            body_text=text,
+            url=url, title=title or document_id, metadata=metadata, body_text=extracted.body_text
         )
         self._documents[document_id] = document
         return document
@@ -260,7 +284,7 @@ class CiaReadingRoomConnector:
             response = self.search("disinformation", limit=1)
             search_status = 200
             if not response.results:
-                raise ConnectorUnavailable("CIA official search returned no Reading Room result.")
+                raise ConnectorUnavailable("CIA search returned no Reading Room result.")
             self._fetch_document(response.results[0].document_id)
             document_status = 200
         except ConnectorUnavailable as exc:

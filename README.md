@@ -20,11 +20,11 @@ included five-document graph remains a labeled evaluation checkpoint. Private
 uploads are persisted in the workbench data volume and pass through the same
 source hashing, numbered-line, extraction, and evidence contracts as bundled
 records. Collections retain source references without owning source bytes, and
-deleting one never deletes its documents or graphs. Live CIA acquisition is currently unavailable: the official search
-endpoint returns access denied from both the workstation and Mac mini, while
-Reading Room document routes redirect to the landing page. The workbench keeps
-the connector explicit and provides an operator probe rather than relabeling
-bundled or uploaded sources as live results. The complete product contract is in
+deleting one never deletes its documents or graphs. Live CIA acquisition reads the Reading Room through headless Chromium
+(Playwright; the site redirects plain HTTP clients and the `HeadlessChrome`
+user agent to its landing page). The workbench keeps the connector explicit and
+provides an operator probe rather than relabeling bundled or uploaded sources
+as live results. The complete product contract is in
 [`docs/WORKBENCH_PRODUCT.md`](docs/WORKBENCH_PRODUCT.md).
 
 ## Run the workbench
